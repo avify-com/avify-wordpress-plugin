@@ -40,6 +40,73 @@ class WC_Avify_Rest {
 				),
 			)
 		);
+
+		// Namespace `wc-*`: WooCommerce autentica con sus llaves de API (basic auth o consumer_key) las rutas de
+		// terceros que empiezan así, igual que el resto de la integración. No usa `avify/v1`, que es público.
+		register_rest_route(
+			'wc-avify/v1',
+			'/orders/(?P<order_id>\d+)/checkout-files/(?P<uploader>\d+)/(?P<file_key>\d+)',
+			array(
+				array(
+					'methods'             => 'GET',
+					'callback'            => array( $this, 'avify_v1_checkout_file' ),
+					'permission_callback' => array( $this, 'checkout_file_permissions_check' ),
+				),
+			)
+		);
+	}
+
+	/**
+	 * Solo quien se autenticó con llaves de WooCommerce y puede administrar pedidos.
+	 *
+	 * @return bool
+	 */
+	public function checkout_file_permissions_check() {
+		return current_user_can( 'manage_woocommerce' );
+	}
+
+	/**
+	 * Archivo subido en el checkout con "Checkout Files Upload for WooCommerce". Desde la 2.4.1 ese plugin lo guarda como
+	 * `<pedido>_<n>_<clave>.<aleatorio>.bin` en una carpeta sin acceso directo y solo lo sirve por su propia descarga,
+	 * que exige sesión: Avify lo pide por acá y lo guarda en su almacenamiento.
+	 *
+	 * @param WP_REST_Request $request
+	 *
+	 * @return WP_Error|WP_REST_Response
+	 */
+	public function avify_v1_checkout_file( WP_REST_Request $request ) {
+		$max_bytes = 5 * 1024 * 1024;
+		$order     = wc_get_order( absint( $request['order_id'] ) );
+		if ( ! $order ) {
+			return new WP_Error( 'avify_order_not_found', 'Pedido no encontrado', array( 'status' => 404 ) );
+		}
+
+		$uploader = absint( $request['uploader'] );
+		$files    = $order->get_meta( '_alg_checkout_files_upload_' . $uploader );
+		$file     = is_array( $files ) ? ( $files[ absint( $request['file_key'] ) ] ?? null ) : null;
+		if ( ! is_array( $file ) || empty( $file['tmp_name'] ) ) {
+			return new WP_Error( 'avify_file_not_found', 'Archivo no encontrado', array( 'status' => 404 ) );
+		}
+
+		$uploads_dir = function_exists( 'alg_get_alg_uploads_dir' )
+			? alg_get_alg_uploads_dir( 'checkout_files_upload' )
+			: wp_upload_dir()['basedir'] . '/woocommerce_uploads/alg_uploads/checkout_files_upload';
+		$base_dir    = realpath( $uploads_dir );
+		$path        = realpath( $uploads_dir . '/' . basename( $file['tmp_name'] ) );
+		if ( ! $base_dir || ! $path || 0 !== strpos( $path, $base_dir . DIRECTORY_SEPARATOR ) || ! is_file( $path ) ) {
+			return new WP_Error( 'avify_file_not_found', 'Archivo no encontrado', array( 'status' => 404 ) );
+		}
+		if ( filesize( $path ) > $max_bytes ) {
+			return new WP_Error( 'avify_file_too_large', 'Archivo demasiado grande', array( 'status' => 413 ) );
+		}
+
+		return rest_ensure_response(
+			array(
+				'name'    => isset( $file['name'] ) ? sanitize_file_name( $file['name'] ) : '',
+				'size'    => filesize( $path ),
+				'content' => base64_encode( file_get_contents( $path ) ), // phpcs:ignore WordPress.WP.AlternativeFunctions
+			)
+		);
 	}
 
 	//
